@@ -16,6 +16,7 @@ import time
 from typing import Any, Dict, Optional
 
 from agent.api_error_summary import is_provider_stream_parse_error
+from agent.model_metadata import is_local_endpoint
 from agent.error_classifier import RETRYABLE_CLIENT_REASONS, FailoverReason, classify_api_error
 from agent.turn_overflow import recover_from_overflow
 from agent.turn_recovery import (
@@ -128,6 +129,16 @@ def handle_api_error(
         base_url=str(getattr(agent, "base_url", "") or ""),
         api_key=getattr(agent, "api_key", None),
     )
+    # A local model endpoint that stops sending bytes mid-stream is wedged, not slow: the same
+    # request against the same stuck server buys one more read timeout per retry and nothing else.
+    # The stream read timeout already ended the attempt; end the turn with it so the caller, and
+    # everything queued behind it, hears about it instead of waiting out identical failures.
+    if (
+        type(api_error).__name__ in ("ReadTimeout", "APITimeoutError")
+        and is_local_endpoint(str(getattr(agent, "base_url", "") or ""))
+    ):
+        classified.retryable = False
+        logger.debug("Local endpoint timed out mid-stream - not retrying the same wedged call")
     logger.debug(
         "Error classified: reason=%s status=%s retryable=%s compress=%s rotate=%s fallback=%s",
         classified.reason.value, classified.status_code,

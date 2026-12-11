@@ -2905,8 +2905,13 @@ class _StreamingCall(StreamingWaitMonitor):
         read = env_float("HERMES_STREAM_READ_TIMEOUT", 120.0)
         stale = self._stream_stale_timeout
         if read == 120.0 and self.agent.base_url and is_local_endpoint(self.agent.base_url):
-            read = base  # local providers prefill for minutes
-            logger.debug("Local provider detected (%s) — stream read timeout raised to %.0fs", self.agent.base_url, read)
+            # Local providers prefill for minutes, so the 120s default is too tight — but raising the
+            # read timeout to the whole call budget (1800s by default) means a local endpoint that
+            # accepts the request and then stops sending bytes hangs the turn for half an hour while
+            # the caller has already given up on it and every message queued behind it waits. Bound
+            # it instead: generous for a real prefill, short enough that a wedged stream fails.
+            read = min(base, env_float("HERMES_STREAM_READ_TIMEOUT_LOCAL", 300.0))
+            logger.debug("Local provider detected (%s) — stream read timeout bounded to %.0fs", self.agent.base_url, read)
         elif read == 120.0 and stale is not None and stale != float("inf") and stale > read:
             # Reasoning models pause mid-stream for minutes; the stale detector
             # tolerates that, so the raw read timeout must not fire first.

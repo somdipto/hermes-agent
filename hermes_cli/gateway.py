@@ -2013,6 +2013,10 @@ def stop_profile_gateway() -> bool:
             _force_terminate_known_gateway_pids({pid: expected_start_time})
     else:
         _mark_planned_stop(pid)
+        # Capture identity BEFORE the signal (as the Windows path does): a PID recycled during the
+        # wait must not be force-killed, and a wedged gateway never handles SIGTERM at all.
+        from gateway.status import get_process_start_time
+        expected_start_time = get_process_start_time(pid)
         try:
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -2023,10 +2027,30 @@ def stop_profile_gateway() -> bool:
 
     # ``_pid_exists``, NOT ``os.kill(pid, 0)`` (TerminateProcess on Windows).
     from gateway.status import _pid_exists
+    stopped = False
     for _ in range(20):
         if not _pid_exists(pid):
+            stopped = True
             break
         time.sleep(0.5)
+    if not stopped and not is_windows():
+        # A gateway that stopped answering its control socket (a hung turn, a stopped process, a
+        # blocked syscall) never handles SIGTERM, so the graceful wait above always times out and
+        # the owner keeps ``gateway.lock`` - the next launch then reads the held lock as "starting"
+        # and dies on the ensure deadline. Escalate like the Windows path: start-time-guarded force
+        # kill, bounded wait, and report the truth instead of printing success over a live owner.
+        from gateway.status import terminate_pid
+        try:
+            terminate_pid(pid, force=True, expected_start_time=expected_start_time)
+        except ProcessLookupError:
+            stopped = True
+        except OSError as exc:
+            logger.debug("force stop of PID %s refused: %s", pid, exc)
+        for _ in range(10):
+            if not _pid_exists(pid):
+                stopped = True
+                break
+            time.sleep(0.5)
 
     if get_running_pid() is None:
         remove_pid_file()
@@ -2038,7 +2062,7 @@ def stop_profile_gateway() -> bool:
         _reap_unsupervised_gateway_orphans(extra_exclude={pid} if pid else None)
     except Exception as exc:
         logger.debug("orphan reap after stop_profile_gateway failed: %s", exc)
-    return True
+    return stopped
 
 
 def is_linux() -> bool:
